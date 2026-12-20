@@ -15,18 +15,36 @@ Scientifically validated, fixed-schema calibration-event and hourly hardware-sta
 
 ---
 
-## 2. Layered Architecture (`v2`)
+## 2. Repository Layout & Layered Architecture (`v2`)
+
+**This repository publishes the complete validated `v2` dataset directly in the active root directories** (`gen_20261220T065824Z_73c71af6`, `358.80 MB` / `342.18 MiB` across `45` Parquet files — every individual file is under GitHub's `100 MiB` limit, so **no Git LFS is required**). Legacy `v1` Parquet files have been replaced in place and remain recoverable via Git commit `5b00a02`.
 
 See [docs/data_schema.md](docs/data_schema.md) for full column types.
 
-| Layer | Location | Properties | Purpose |
-|---|---|---|---|
-| **Layer 0 — Raw** | External (`train-*.parquet`, immutable) | `35` IBM props + `16` weather cols | Immutable upstream source |
-| **Layer 1 — Normalized Events** | `v2_archive/generations/<gen>/events/<backend>/<backend>_events.parquet` | **31 non-threshold IBM props** (all 15 durations retained!) | Statistical inference, drift fitting, exact-`calibrated_time` readout triples, sub-hour CZ/SX events |
-| **Layer 2 — Hourly Snapshots** | `v2_archive/generations/<gen>/<backend>/<backend>_YYYY-MM.parquet` | **19 IBM-parity props** (`ns` / `fraction`) | Time-indexed hardware states & simulator replay (`retrospective` materialized; `causal` on-demand via API/CLI) |
-| **Audit & Manifests** | `adjustments.parquet`, `manifest_partitions.csv`, `manifest_backends.csv`, `unit_policy.json`, `sync_state.json`, `CURRENT.json` | — | SHA-256 verification, generation-based publication, value-aware provenance |
+| Layer | Repository Location | Size / Rows | Properties | Purpose |
+|---|---|---|---|---|
+| **Layer 0 — Raw** | External (`train-*.parquet`, immutable) | `123.74 MB` / `40,195,678` rows | `35` IBM props + `16` weather cols | Immutable upstream source |
+| **Layer 1 — Normalized Events** | `events/<backend>/<backend>_events.parquet` | `231.42 MB` / **`32,774,914` events** | **31 non-threshold IBM props** (all 15 durations retained!) | Statistical inference, drift fitting, exact-`calibrated_time` readout triples, sub-hour CZ/SX events |
+| **Layer 2 — Hourly Snapshots** | `<backend>/<backend>_YYYY-MM.parquet` (`40` files) | `118.46 MB` / **`86,401,912` rows** | **19 IBM-parity props** (`ns` / `fraction`) | Time-indexed hardware states & simulator replay (`retrospective` published; `causal` on-demand via API/CLI) |
+| **Audit & Manifests** | `adjustments.parquet` (`8.92 MB`, `1,286,922` rows), `manifest_partitions.csv`, `manifest_backends.csv`, `validation_manifest.csv`, `unit_policy.json`, `generation.json`, `sync_state.json` | — | — | SHA-256 verification, value-aware provenance |
 
-*(Excluded from `v2`: 4 arbitrary-unit discriminator thresholds `measure_*_threshold` and all 16 environmental/space-weather columns, specifically excluding `SN` which is CC-BY-NC-4.0.)*
+*(Excluded from `v2`: 4 arbitrary-unit discriminator thresholds `measure_*_threshold` and all 16 environmental/space-weather columns, specifically excluding `SN` which is CC-BY-NC-4.0. Note: `csv_exports/` contains illustrative CSV exports from earlier inspection; regenerate fresh `v2` CSVs anytime with `export_csv.py`.)*
+
+### Quick Load (No Git LFS Required)
+
+```python
+import pandas as pd
+
+# Layer 1: normalized calibration events (recommended for statistics & drift analysis)
+ev = pd.read_parquet("events/ibm_fez/ibm_fez_events.parquet")
+
+# Layer 2: reconstructed retrospective hourly hardware states
+hr = pd.read_parquet("ibm_fez/ibm_fez_2026-12.parquet")
+
+# On-demand collector-causal snapshot from Layer 1 events
+from calibration_pipeline.snapshots import snapshot
+causal_snap = snapshot(ev, backend="ibm_fez", timestamp_utc="2026-12-18T09:00:00Z", policy="causal")
+```
 
 ---
 
@@ -81,11 +99,11 @@ python -X utf8 sync_incremental.py \
   --archive-dir v2_archive \
   --revision <new_hf_commit_sha>
 
-# Export single-hour CSV (retrospective or collector-causal; default Operational=Unknown)
-python -X utf8 export_csv.py --archive-dir v2_archive --backend ibm_fez --time "2026-12-18 09:00Z" --policy causal --format long
+# Export single-hour CSV directly from the published root v2 dataset (retrospective or collector-causal)
+python -X utf8 export_csv.py --archive-dir . --backend ibm_fez --time "2026-12-18 09:00Z" --policy causal --format long
 
 # Validate snapshot against an IBM web CSV download
-python -X utf8 validation/validate_against_ibm.py --archive-dir v2_archive --backend ibm_fez --time "2026-12-18 09:00Z" --ibm-csv /path/to/ibm.csv
+python -X utf8 validation/validate_against_ibm.py --archive-dir . --backend ibm_fez --time "2026-12-18 09:00Z" --ibm-csv /path/to/ibm.csv
 
 # Run automated unit & regression tests (stdlib unittest OR pytest)
 python -X utf8 -m unittest discover -s tests -v
@@ -95,12 +113,11 @@ python -X utf8 -m unittest discover -s tests -v
 
 ---
 
-## 7. Storage Separation & Dual Licensing
+## 7. Storage Layout & Dual Licensing
 
-**Recommended storage layout:**
-- **GitHub:** source code (`calibration_pipeline/`, CLIs), `tests/`, `validation/`, `docs/`, `unit_policy.json`, manifests, and small examples.
-- **Hugging Face / approved research storage:** full `v2_archive/` (`events/` + hourly Parquets + `adjustments.parquet`, kept out of Git via `.gitignore`).
-- **Rudra Server:** local cached dataset copies, analysis scripts, and simulation outputs.
+- **GitHub (`main`):** Complete validated `v2` pipeline, tests, validation scripts, docs, manifests, **and** the canonical `v2` Parquet archive (`events/`, `ibm_*/`, `adjustments.parquet`, `358.80 MB` total; max single file `84.74 MiB`, ordinary Git — no Git LFS).
+- **Ignored locally:** `v2_archive/`, `_staging/`, `generations/`, raw Hugging Face downloads (`train-*.parquet`), `sim_outputs/`, caches, virtualenvs, and credentials.
+- **Historical `v1`:** Still recoverable from Git commit `5b00a02`; `v2` is the recommended active research dataset.
 
 **Licensing (separate for code vs data):**
 - **Software / scripts / tests / docs:** **MIT License** (see [LICENSE](LICENSE)).

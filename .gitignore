@@ -37,9 +37,11 @@ Thumbs.db
 *token*
 qiskit-ibm.json
 
-# Generated large v2 archive, raw HF downloads, staging & local simulation outputs
+# Local working archives, staging dirs, raw HF downloads & simulation outputs
+# (Canonical published v2 Parquets in events/, ibm_*/, and adjustments.parquet ARE tracked!)
 v2_archive/
 _staging/
+generations/
 raw_data/
 hf_cache/
 sim_outputs/
