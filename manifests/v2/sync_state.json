@@ -1,0 +1,90 @@
+{
+  "dataset": "phanerozoic/qiskit-calibration-drift",
+  "source_revision": "dd20e3056deb71a57be16b5ca838aa8f76fb253b",
+  "schema_version": "2.0.0",
+  "unit_policy_version": "2.0.0",
+  "generation_id": "gen_20261220T065824Z_73c71af6",
+  "policy": "retrospective",
+  "policies_materialized": [
+    "retrospective"
+  ],
+  "built_at_utc": "2026-12-20T07:10:17Z",
+  "backends": {
+    "ibm_fez": {
+      "last_snapshot_utc": "2026-12-20T03:00:00Z",
+      "last_snapshot_ist": "2026-12-20T08:30:00+05:30",
+      "last_observed_time_utc": "2026-12-20T03:34:08+00:00",
+      "last_calibrated_time_utc": "2026-12-20T03:22:46.615459+00:00",
+      "months_materialized": [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+        "2026-05",
+        "2026-06",
+        "2026-07",
+        "2026-08",
+        "2026-09",
+        "2026-10",
+        "2026-11",
+        "2026-12"
+      ],
+      "policy": "retrospective"
+    },
+    "ibm_kingston": {
+      "last_snapshot_utc": "2026-12-20T04:00:00Z",
+      "last_snapshot_ist": "2026-12-20T09:30:00+05:30",
+      "last_observed_time_utc": "2026-12-20T04:34:22+00:00",
+      "last_calibrated_time_utc": "2026-12-20T04:09:26.038051+00:00",
+      "months_materialized": [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+        "2026-05",
+        "2026-06",
+        "2026-07",
+        "2026-08",
+        "2026-09",
+        "2026-10",
+        "2026-11",
+        "2026-12"
+      ],
+      "policy": "retrospective"
+    },
+    "ibm_marrakesh": {
+      "last_snapshot_utc": "2026-12-15T04:00:00Z",
+      "last_snapshot_ist": "2026-12-15T09:30:00+05:30",
+      "last_observed_time_utc": "2026-12-15T04:00:00+00:00",
+      "last_calibrated_time_utc": "2026-12-15T03:42:16.969995+00:00",
+      "months_materialized": [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+        "2026-05",
+        "2026-06",
+        "2026-07",
+        "2026-08",
+        "2026-09",
+        "2026-10",
+        "2026-11",
+        "2026-12"
+      ],
+      "policy": "retrospective"
+    },
+    "ibm_torino": {
+      "last_snapshot_utc": "2026-04-01T14:00:00Z",
+      "last_snapshot_ist": "2026-04-01T19:30:00+05:30",
+      "last_observed_time_utc": "2026-04-01T14:43:42.453400+00:00",
+      "last_calibrated_time_utc": "2026-04-01T12:56:01+00:00",
+      "months_materialized": [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04"
+      ],
+      "policy": "retrospective"
+    }
+  }
+}

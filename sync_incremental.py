@@ -1,348 +1,321 @@
 """
-Incremental sync tool for C:/Users/reddy/Desktop/Quantum/calibration_data.
+Revision-aware, generation-published incremental sync for v2 calibration archives.
 
-- Reads current last_snapshot_utc per backend from sync_state.json (or existing monthly Parquets).
-- Downloads/reads a newer raw Parquet snapshot of phanerozoic/qiskit-calibration-drift.
-- Appends ONLY hourly snapshots strictly AFTER each backend's last_snapshot_utc,
-  preserving the EXACT fixed schema, ns standard time unit, missing/ceiling masking,
-  and all review flags from build_calibration_archive.py.
-- Appends ONLY new adjustment rows to adjustments.parquet (no duplicates).
-- Updates validation_manifest.csv and permanently writes the new watermark to sync_state.json.
+Detects added, deleted, and modified calibration events across ALL historical
+timestamps by comparing the previous generation's normalized event table against
+the newly normalized event table, then rebuilds every affected monthly partition
+(propagating across month boundaries until superseded) into a new atomic generation.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import logging
+from pathlib import Path
+import shutil
 import sys
 import time
-from datetime import datetime, timezone
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import build_calibration_archive as bca  # noqa: E402
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
-STATE_PATH = os.path.join(HERE, "sync_state.json")
-ADJ_PATH = os.path.join(HERE, "adjustments.parquet")
-MANIFEST_PATH = os.path.join(HERE, "validation_manifest.csv")
-BACKENDS = ["ibm_fez", "ibm_kingston", "ibm_marrakesh", "ibm_torino"]
+from calibration_pipeline import schema as S  # noqa: E402
+from calibration_pipeline.events import RAW_REQUIRED_COLS, build_normalized_events  # noqa: E402
+from calibration_pipeline.io_atomic import (  # noqa: E402
+    ArchiveLock,
+    atomic_write_json,
+    atomic_write_parquet,
+    make_generation_id,
+    publish_generation,
+    resolve_generation_dir,
+    sha256_file,
+)
+from calibration_pipeline.manifest import (  # noqa: E402
+    build_partition_record,
+    dedup_adjustments_table,
+    recompute_partition_stats_from_disk,
+)
+from calibration_pipeline.snapshots import build_observed_hourly_keys, reconstruct_snapshots  # noqa: E402
+from calibration_pipeline.sync import affected_months_for_diff, diff_normalized_events  # noqa: E402
+from calibration_pipeline.units import UNIT_POLICY_VERSION, registry_as_records  # noqa: E402
+
+LOG = logging.getLogger("sync_incremental")
 IST_OFFSET = pd.Timedelta(hours=5, minutes=30)
 
 
-def get_existing_last_snapshot(backend: str) -> pd.Timestamp | None:
-    b_dir = os.path.join(HERE, backend)
-    if not os.path.isdir(b_dir):
-        return None
-    files = sorted(f for f in os.listdir(b_dir) if f.endswith(".parquet"))
-    if not files:
-        return None
-    last_file = os.path.join(b_dir, files[-1])
-    ts = pq.read_table(last_file, columns=["snapshot_utc"]).column("snapshot_utc").to_pandas()
-    return ts.max() if len(ts) else None
+def sync_archive(
+    raw_parquet: Path,
+    archive_root: Path,
+    source_revision: str,
+    backends: list[str] | None = None,
+    policy: str = "retrospective",
+    as_of_utc: pd.Timestamp | None = None,
+    clock_skew_hours: float = 24.0,
+    keep_last: int = 2,
+    extra_trailing_days: float = 0.0,
+) -> dict:
+    t0 = time.time()
+    prev_gen_dir = resolve_generation_dir(archive_root)
+    prev_state = json.loads((prev_gen_dir / "sync_state.json").read_text(encoding="utf-8"))
+    prev_pman = pd.read_csv(prev_gen_dir / "manifest_partitions.csv")
+    prev_bman = pd.read_csv(prev_gen_dir / "manifest_backends.csv")
+    prev_adj = pq.read_table(prev_gen_dir / "adjustments.parquet")
 
+    if backends is None:
+        backends = list(prev_state.get("backends", {}).keys()) or list(S.BACKEND_N_QUBITS.keys())
 
-def build_hours_table(
-    backend: str,
-    df: pd.DataFrame,
-    all_keys: list[tuple[str, int, int]],
-    ticks: pd.DatetimeIndex,
-) -> tuple[pa.Table, dict]:
-    n_qubits = bca.BACKEND_N_QUBITS[backend]
-    n_keys = len(all_keys)
-    n_h = len(ticks)
-    ticks_s = ticks.as_unit("s")
-    m_us = ticks.to_numpy(dtype="datetime64[us]").view(np.int64)
-    N = n_h * n_keys
+    # Validate sync_state.json vs on-disk manifest loudly
+    for b in backends:
+        if b in prev_state.get("backends", {}):
+            state_last = prev_state["backends"][b].get("last_snapshot_utc")
+            sub = prev_pman[(prev_pman["backend"] == b) & (prev_pman["policy"] == policy)]
+            if len(sub) and state_last is None:
+                LOG.warning("[%s] sync_state.json missing last_snapshot_utc despite %d partitions on disk", b, len(sub))
 
-    # Pre-group events by key
-    df_s = df.sort_values("calibrated_time", kind="mergesort")
-    key_arrays: dict[tuple[str, int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    for k, grp in df_s.groupby(["property", "qubit_a", "qubit_b"], observed=True):
-        key_arrays[k] = (
-            grp["calibrated_time"].to_numpy(dtype="datetime64[us]").view(np.int64),
-            grp["value"].to_numpy(dtype=np.float64),
-            grp["is_ceiling"].to_numpy(dtype=bool),
-            grp["fbits"].to_numpy(dtype=np.int32),
-        )
-
-    k_props = np.array([k[0] for k in all_keys], dtype=object)
-    k_scopes = np.array([bca.PROP_META[k[0]][0] for k in all_keys], dtype=object)
-    k_units = np.array([bca.PROP_META[k[0]][1] for k in all_keys], dtype=object)
-    k_qa = np.array([k[1] for k in all_keys], dtype=np.int16)
-    k_qb = np.array([k[2] for k in all_keys], dtype=np.int16)
-    k_stale_h = np.array([bca.STALE_HOURS.get(k[0], 96.0) for k in all_keys], dtype=np.float32)
-
-    key_pos = {k: i for i, k in enumerate(all_keys)}
-    t1_idx = np.array([key_pos[("T1", q, -1)] for q in range(n_qubits)], dtype=np.int32)
-    t2_idx = np.array([key_pos[("T2", q, -1)] for q in range(n_qubits)], dtype=np.int32)
-    cz_keys = [k for k in all_keys if k[0] == "cz_gate_error"]
-    cz_pos = np.array([key_pos[k] for k in cz_keys], dtype=np.int32)
-    cz_sx_a = np.array([key_pos[("sx_gate_error", k[1], -1)] for k in cz_keys], dtype=np.int32)
-    cz_sx_b = np.array([key_pos[("sx_gate_error", k[2], -1)] for k in cz_keys], dtype=np.int32)
-
-    val_mat = np.full((n_h, n_keys), np.nan, dtype=np.float64)
-    cal_mat = np.full((n_h, n_keys), np.iinfo(np.int64).min, dtype=np.int64)
-    miss_mat = np.ones((n_h, n_keys), dtype=bool)
-    ceil_mat = np.zeros((n_h, n_keys), dtype=bool)
-    fbit_mat = np.zeros((n_h, n_keys), dtype=np.int32)
-
-    for j, k in enumerate(all_keys):
-        arr = key_arrays.get(k)
-        if arr is None:
-            continue
-        ct_arr, v_arr, c_arr, fb_arr = arr
-        idx = np.searchsorted(ct_arr, m_us, side="right") - 1
-        hit = idx >= 0
-        if not hit.any():
-            continue
-        ih = idx[hit]
-        miss_mat[hit, j] = False
-        ceil_mat[hit, j] = c_arr[ih]
-        cal_mat[hit, j] = ct_arr[ih]
-        fbit_mat[hit, j] = fb_arr[ih]
-        v_sel = v_arr[ih]
-        v_sel[c_arr[ih]] = np.nan
-        val_mat[hit, j] = v_sel
-
-    age_mat = np.full((n_h, n_keys), np.nan, dtype=np.float32)
-    valid_cal = ~miss_mat
-    if valid_cal.any():
-        hi_v, ji_v = np.where(valid_cal)
-        age_mat[hi_v, ji_v] = ((m_us[hi_v] - cal_mat[hi_v, ji_v]) / 3.6e9).astype(np.float32)
-
-    stale_mat = valid_cal & (age_mat > k_stale_h[None, :])
-    fbit_mat[stale_mat] |= 1 << 12
-
-    outage_h = (ticks >= bca.T_OUTAGE_START) & (ticks <= bca.T_OUTAGE_END)
-    if outage_h.any():
-        fbit_mat[outage_h, :] |= 1 << 14
-
-    t1_v = val_mat[:, t1_idx]
-    t2_v = val_mat[:, t2_idx]
-    t_viol = np.isfinite(t1_v) & np.isfinite(t2_v) & (t2_v > 2.0 * t1_v)
-    if t_viol.any():
-        hi, qi = np.where(t_viol)
-        fbit_mat[hi, t1_idx[qi]] |= 1 << 13
-        fbit_mat[hi, t2_idx[qi]] |= 1 << 13
-
-    if len(cz_pos):
-        cv = val_mat[:, cz_pos]
-        smax = np.fmax(val_mat[:, cz_sx_a], val_mat[:, cz_sx_b])
-        gh_viol = np.isfinite(cv) & np.isfinite(smax) & (cv < smax)
-        if gh_viol.any():
-            hi, ci = np.where(gh_viol)
-            fbit_mat[hi, cz_pos[ci]] |= 1 << 15
-
-    has_warn = (fbit_mat & bca.WARN_MASK) != 0
-    status_code = np.zeros((n_h, n_keys), dtype=np.int8)
-    status_code[has_warn] = 1
-    status_code[ceil_mat] = 2
-    status_code[miss_mat] = 3
-    status_lut = np.array(["ok", "flagged", "ceiling", "missing"], dtype=object)
-
-    val_flat = val_mat.reshape(N)
-    st_flat = status_code.reshape(N)
-    assert np.isnan(val_flat[st_flat >= 2]).all(), "Missing/ceiling value not null!"
-    assert np.isfinite(val_flat[st_flat <= 1]).all(), "Non-missing/non-ceiling value not finite!"
-
-    snap_col = np.repeat(ticks_s.to_numpy(dtype="datetime64[s]"), n_keys)
-    regime_h = np.where(ticks < bca.T_REGIME_CUT, "pre_2026-05-08", "post_2026-05-08")
-    regime_col = np.repeat(regime_h, n_keys)
-
-    tbl = pa.table(
-        {
-            "snapshot_utc": pa.array(snap_col, type=pa.timestamp("s", tz="UTC")),
-            "backend": pa.array(np.full(N, backend, dtype=object), type=pa.string()),
-            "property": pa.array(np.tile(k_props, n_h), type=pa.string()),
-            "scope": pa.array(np.tile(k_scopes, n_h), type=pa.string()),
-            "qubit_a": pa.array(np.tile(k_qa, n_h), type=pa.int16()),
-            "qubit_b": pa.array(np.tile(k_qb, n_h), type=pa.int16()),
-            "value": pa.array(val_flat, from_pandas=True, type=pa.float64()),
-            "unit": pa.array(np.tile(k_units, n_h), type=pa.string()),
-            "status": pa.array(status_lut[st_flat], type=pa.string()),
-            "flags": pa.array(bca.decode_flags_cached(fbit_mat.reshape(N)), type=pa.string()),
-            "calibrated_time": pa.array(cal_mat.reshape(N), mask=miss_mat.reshape(N), type=pa.timestamp("us", tz="UTC")),
-            "age_hours": pa.array(age_mat.reshape(N), from_pandas=True, type=pa.float32()),
-            "regime": pa.array(regime_col, type=pa.string()),
-        },
-        schema=bca.SNAPSHOT_ARROW_SCHEMA,
+    max_sane_time = (
+        as_of_utc + pd.Timedelta(hours=clock_skew_hours)
+        if as_of_utc is not None
+        else pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=clock_skew_hours)
     )
-    stats = {
-        "t2_gt_2t1_cells": int(t_viol.sum()) * 2,
-        "stale_cells": int(stale_mat.sum()),
+
+    gen_id = make_generation_id("sync")
+    staging_dir = archive_root / "_staging" / gen_id
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    dataset = ds.dataset(str(raw_parquet), format="parquet")
+
+    part_records: list[dict] = []
+    backend_records: list[dict] = []
+    adj_tables: list[pa.Table] = [prev_adj]
+    state_backends: dict[str, dict] = {}
+    required_files = ["manifest_partitions.csv", "manifest_backends.csv", "adjustments.parquet", "sync_state.json", "unit_policy.json"]
+    diff_summary: dict[str, dict] = {}
+
+    try:
+        with ArchiveLock(archive_root):
+            for b in backends:
+                flt = (ds.field("backend") == b) & ds.field("property").isin(S.EVENT_PROPS)
+                raw_df = dataset.to_table(columns=RAW_REQUIRED_COLS, filter=flt).to_pandas()
+                new_ev_tbl, new_adj_tbl, ev_stats = build_normalized_events(
+                    raw_df=raw_df,
+                    backend=b,
+                    source_revision=source_revision,
+                    max_sane_time=max_sane_time,
+                    generation_id=gen_id,
+                )
+                del raw_df
+                adj_tables.append(new_adj_tbl)
+                new_ev_df = new_ev_tbl.to_pandas()
+
+                prev_ev_path = prev_gen_dir / f"events/{b}/{b}_events.parquet"
+                if prev_ev_path.exists():
+                    old_ev_df = pq.read_table(prev_ev_path).to_pandas()
+                else:
+                    old_ev_df = pd.DataFrame(columns=[f.name for f in S.EVENT_ARROW_SCHEMA])
+
+                diff = diff_normalized_events(old_ev_df, new_ev_df)
+                diff_summary[b] = {
+                    "added": diff["n_added"],
+                    "deleted": diff["n_deleted"],
+                    "modified": diff["n_modified"],
+                }
+                LOG.info(
+                    "[%s] Event diff vs %s: +%d added, -%d deleted, ~%d modified",
+                    b, prev_gen_dir.name, diff["n_added"], diff["n_deleted"], diff["n_modified"],
+                )
+
+                ev_rel = f"events/{b}/{b}_events.parquet"
+                ev_path = staging_dir / ev_rel
+                atomic_write_parquet(new_ev_tbl, ev_path)
+                required_files.append(ev_rel)
+                ev_stats["events_file"] = ev_rel
+                ev_stats["events_bytes"] = int(ev_path.stat().st_size)
+                ev_stats["events_sha256"] = sha256_file(ev_path)
+                ev_stats["generation_id"] = gen_id
+                del new_ev_tbl
+
+                obs_min = new_ev_df["observed_time"].min()
+                obs_max = new_ev_df["observed_time"].max()
+                cal_max = new_ev_df["calibrated_time"].max()
+                all_ticks = pd.date_range(obs_min.floor("h"), obs_max.floor("h"), freq="1h", tz="UTC")
+                all_months = sorted(all_ticks.strftime("%Y-%m").unique().tolist())
+
+                # Determine affected months (respecting prior materialized subset if staged)
+                prev_b_parts = prev_pman[(prev_pman["backend"] == b) & (prev_pman["policy"] == policy)]
+                prev_months = sorted(prev_b_parts["month"].astype(str).unique().tolist())
+                prev_last_m = prev_months[-1] if prev_months else None
+                new_tail_months = [m for m in all_months if (prev_last_m is None or m > prev_last_m)]
+
+                # Only rebuild months inside prior materialized scope + any brand-new tail months
+                scope_months = sorted(set(prev_months) | set(new_tail_months))
+                changed_months = affected_months_for_diff(
+                    diff=diff,
+                    old_events=old_ev_df,
+                    new_events=new_ev_df,
+                    all_months=scope_months,
+                    policy=policy,
+                    extra_trailing_days=extra_trailing_days,
+                )
+                rebuild_set = set(changed_months) | set(new_tail_months)
+
+                # If observed CZ edge key set grew, rebuild all scoped months for fixed-schema parity
+                all_keys = build_observed_hourly_keys(new_ev_df, b)
+                prev_kph = int(prev_b_parts["keys_per_hour"].iloc[0]) if len(prev_b_parts) else len(all_keys)
+                if len(all_keys) != prev_kph:
+                    LOG.info("[%s] Observed key count changed (%d -> %d); rebuilding all scoped months", b, prev_kph, len(all_keys))
+                    rebuild_set = set(scope_months)
+
+                ev_stats["observed_hourly_keys"] = len(all_keys)
+                ev_stats["observed_cz_edges_directed"] = int(sum(1 for k in all_keys if k[0] == "cz_gate_error"))
+                ev_stats["first_observed_utc"] = obs_min.isoformat()
+                ev_stats["last_observed_utc"] = obs_max.isoformat()
+                ev_stats["last_calibrated_utc"] = cal_max.isoformat()
+                backend_records.append(ev_stats)
+
+                pol_prefix = "" if policy == "retrospective" else f"{policy}/"
+                for ym in scope_months:
+                    rel = f"{pol_prefix}{b}/{b}_{ym}.parquet"
+                    dst = staging_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    prev_file = prev_gen_dir / rel
+
+                    if ym not in rebuild_set and prev_file.exists():
+                        # Unchanged partition: copy verbatim & recompute manifest record honestly
+                        shutil.copy2(prev_file, dst)
+                        st = recompute_partition_stats_from_disk(dst)
+                    else:
+                        m_ticks = all_ticks[all_ticks.strftime("%Y-%m") == ym]
+                        if len(m_ticks) == 0:
+                            continue
+                        snap_tbl, st = reconstruct_snapshots(
+                            events_df=new_ev_df,
+                            backend=b,
+                            ticks=m_ticks,
+                            policy=policy,
+                            all_keys=all_keys,
+                            source_revision=source_revision,
+                        )
+                        atomic_write_parquet(snap_tbl, dst)
+                        del snap_tbl
+
+                    required_files.append(rel)
+                    part_records.append(
+                        build_partition_record(
+                            parquet_path=dst,
+                            rel_path=rel,
+                            backend=b,
+                            month=ym,
+                            policy=policy,
+                            stats=st,
+                            source_revision=source_revision,
+                            generation_id=gen_id,
+                        )
+                    )
+
+                last_m = scope_months[-1] if scope_months else None
+                last_tick = all_ticks[all_ticks.strftime("%Y-%m") == last_m][-1] if last_m else None
+                state_backends[b] = {
+                    "last_snapshot_utc": last_tick.strftime("%Y-%m-%dT%H:%M:%SZ") if last_tick is not None else None,
+                    "last_snapshot_ist": (last_tick + IST_OFFSET).strftime("%Y-%m-%dT%H:%M:%S+05:30") if last_tick is not None else None,
+                    "last_observed_time_utc": obs_max.isoformat(),
+                    "last_calibrated_time_utc": cal_max.isoformat(),
+                    "months_materialized": scope_months,
+                    "rebuilt_months": sorted(rebuild_set),
+                    "policy": policy,
+                }
+                del old_ev_df, new_ev_df
+
+            adj_comb = dedup_adjustments_table(adj_tables)
+            atomic_write_parquet(adj_comb, staging_dir / "adjustments.parquet")
+
+            pd.DataFrame(part_records).sort_values(["policy", "backend", "month"]).to_csv(
+                staging_dir / "manifest_partitions.csv", index=False
+            )
+            pd.DataFrame(backend_records).sort_values(["backend"]).to_csv(
+                staging_dir / "manifest_backends.csv", index=False
+            )
+            atomic_write_json(
+                staging_dir / "unit_policy.json",
+                {"unit_policy_version": UNIT_POLICY_VERSION, "registry": registry_as_records()},
+            )
+            sync_state = {
+                "dataset": "phanerozoic/qiskit-calibration-drift",
+                "source_revision": source_revision,
+                "previous_source_revision": prev_state.get("source_revision"),
+                "schema_version": S.SCHEMA_VERSION,
+                "unit_policy_version": UNIT_POLICY_VERSION,
+                "generation_id": gen_id,
+                "policy": policy,
+                "synced_at_utc": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "diff_summary": diff_summary,
+                "backends": state_backends,
+            }
+            atomic_write_json(staging_dir / "sync_state.json", sync_state)
+
+            target = publish_generation(
+                root=archive_root,
+                staging_dir=staging_dir,
+                generation_id=gen_id,
+                metadata={
+                    "source_revision": source_revision,
+                    "schema_version": S.SCHEMA_VERSION,
+                    "unit_policy_version": UNIT_POLICY_VERSION,
+                    "policy": policy,
+                    "diff_summary": diff_summary,
+                    "total_partitions": len(part_records),
+                    "adjustments_rows": int(adj_comb.num_rows),
+                },
+                required_files=required_files,
+                keep_last=keep_last,
+            )
+    except Exception:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    return {
+        "generation_id": gen_id,
+        "generation_dir": str(target),
+        "elapsed_seconds": round(time.time() - t0, 2),
+        "diff_summary": diff_summary,
+        "rebuilt_months": {b: state_backends[b]["rebuilt_months"] for b in backends},
     }
-    return tbl, stats
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--raw-parquet", required=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    ap = argparse.ArgumentParser(description="Revision-aware incremental sync for v2 calibration archive.")
+    ap.add_argument("--raw-parquet", required=True, type=Path)
+    ap.add_argument("--archive-dir", required=True, type=Path)
     ap.add_argument("--revision", required=True)
-    ap.add_argument("--last-modified", required=True)
+    ap.add_argument("--backends", nargs="*", default=None)
+    ap.add_argument("--policy", default="retrospective", choices=["retrospective", "causal"])
+    ap.add_argument("--as-of-utc", default=None)
+    ap.add_argument("--clock-skew-hours", type=float, default=24.0)
+    ap.add_argument("--keep-last", type=int, default=2)
     args = ap.parse_args()
 
-    # Expand T_MAX_SANE dynamically to current UTC + 1 day for future syncs
-    now_utc = pd.Timestamp.now(tz="UTC")
-    bca.T_MAX_SANE = now_utc + pd.Timedelta(days=1)
+    as_of = pd.Timestamp(args.as_of_utc) if args.as_of_utc else None
+    if as_of is not None and as_of.tzinfo is None:
+        as_of = as_of.tz_localize("UTC")
 
-    dataset = ds.dataset(args.raw_parquet, format="parquet")
-    man_df = pd.read_csv(MANIFEST_PATH)
-    adj_existing = pd.read_parquet(ADJ_PATH) if os.path.exists(ADJ_PATH) else None
-    new_adj_parts = []
-
-    state_backends: dict[str, dict] = {}
-    print(f"=== INCREMENTAL SYNC -> rev={args.revision} (lastModified={args.last_modified}) ===")
-
-    for b in BACKENDS:
-        prev_last = get_existing_last_snapshot(b)
-        cols = ["backend", "property", "qubit_a", "qubit_b", "value", "observed_time", "calibrated_time"]
-        flt = (ds.field("backend") == b) & ds.field("property").isin(bca.SCHEMA_PROPS)
-        raw = dataset.to_table(columns=cols, filter=flt).to_pandas()
-        raw_obs_max = raw["observed_time"].max()
-        raw_cal_max = raw["calibrated_time"].max()
-        max_hour = raw_obs_max.floor("h")
-
-        # List 2026-12-20 distinct observed_time values if present
-        d20 = raw[raw["observed_time"] >= pd.Timestamp("2026-12-20 00:00:00+00:00")]["observed_time"].sort_values().unique()
-        print(f"\n[{b}] prev_last_snap={prev_last} | new_raw_obs_max={raw_obs_max} | new_raw_cal_max={raw_cal_max} | max_hour={max_hour}")
-        if len(d20):
-            print(f"  2026-12-20 observed_time ({len(d20)} polls): {str(d20[0])} .. {str(d20[-1])}")
-        else:
-            print("  2026-12-20 observed_time: NONE")
-
-        if prev_last is not None and max_hour <= prev_last:
-            print(f"  -> NO new full hours to push (already synced through {prev_last}).")
-            state_backends[b] = {
-                "last_snapshot_utc": prev_last.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "last_snapshot_ist": (prev_last + IST_OFFSET).strftime("%Y-%m-%dT%H:%M:%S+05:30"),
-                "last_observed_time_utc": raw_obs_max.isoformat(),
-                "last_calibrated_time_utc": raw_cal_max.isoformat(),
-                "new_hours_added": 0,
-            }
-            del raw
-            continue
-
-        start_new = (prev_last + pd.Timedelta(hours=1)) if prev_last is not None else raw["observed_time"].min().floor("h")
-        new_ticks = pd.date_range(start_new, max_hour, freq="1h", tz="UTC")
-        print(f"  -> Pushing {len(new_ticks)} NEW hours: {new_ticks[0]} .. {new_ticks[-1]}")
-
-        df, adj_df, ev_counts = bca.compute_event_flags_and_adjustments(raw, b)
-        del raw
-        all_keys = bca.build_canonical_keys(df, bca.BACKEND_N_QUBITS[b])
-
-        # Filter adjustments strictly to rows not already in existing adjustments
-        if adj_existing is not None and len(adj_df):
-            key_c = ["backend", "property", "qubit_a", "qubit_b", "calibrated_time", "reason"]
-            ex_sub = adj_existing[adj_existing["backend"] == b][key_c]
-            ex_set = set(ex_sub.itertuples(index=False, name=None))
-            keep_mask = [t not in ex_set for t in adj_df[key_c].itertuples(index=False, name=None)]
-            adj_new = adj_df.loc[keep_mask].copy()
-            print(f"  -> New adjustment rows: {len(adj_new):,d} (skipped {len(adj_df)-len(adj_new):,d} already logged)")
-            if len(adj_new):
-                new_adj_parts.append(adj_new)
-        elif len(adj_df):
-            new_adj_parts.append(adj_df)
-
-        # Group new ticks by month and append cleanly (never touching existing hours!)
-        for ym in sorted(new_ticks.strftime("%Y-%m").unique().tolist()):
-            m_ticks = new_ticks[new_ticks.strftime("%Y-%m") == ym]
-            new_tbl, st_extra = build_hours_table(b, df, all_keys, m_ticks)
-            out_path = os.path.join(HERE, b, f"{b}_{ym}.parquet")
-            if os.path.exists(out_path):
-                old_tbl = pq.read_table(out_path)
-                # Safety assertion: zero overlap!
-                old_max = old_tbl.column("snapshot_utc").to_pandas().max()
-                new_min = new_tbl.column("snapshot_utc").to_pandas().min()
-                assert new_min > old_max, f"Overlap detected: old_max={old_max}, new_min={new_min}!"
-                # Parquet v2 stores timestamp[s] as timestamp[ms]; align new_tbl to old_tbl.schema
-                new_tbl = new_tbl.cast(old_tbl.schema)
-                comb_tbl = pa.concat_tables([old_tbl, new_tbl])
-                del old_tbl
-            else:
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                comb_tbl = new_tbl
-            pq.write_table(comb_tbl, out_path, compression="zstd", compression_level=6, use_dictionary=True)
-
-            # Recompute manifest entry for this monthly file
-            st_col = comb_tbl.column("status").to_pandas().value_counts().to_dict()
-            h_cnt = comb_tbl.column("snapshot_utc").to_pandas().nunique()
-            fsize = os.path.getsize(out_path)
-            fhash = bca.sha256_file(out_path)
-
-            row_entry = {
-                "backend": b,
-                "month": ym,
-                "file": f"{b}/{b}_{ym}.parquet",
-                "hours": int(h_cnt),
-                "keys_per_hour": len(all_keys),
-                "rows": int(comb_tbl.num_rows),
-                "ok": int(st_col.get("ok", 0)),
-                "flagged": int(st_col.get("flagged", 0)),
-                "ceiling": int(st_col.get("ceiling", 0)),
-                "missing": int(st_col.get("missing", 0)),
-                "t2_gt_2t1_cells": int((man_df.loc[(man_df["backend"]==b)&(man_df["month"]==ym), "t2_gt_2t1_cells"].sum()) + st_extra["t2_gt_2t1_cells"]),
-                "stale_cells": int((man_df.loc[(man_df["backend"]==b)&(man_df["month"]==ym), "stale_cells"].sum()) + st_extra["stale_cells"]),
-                "bytes": fsize,
-                "sha256": fhash,
-                "raw_backend_events": ev_counts["raw_events"],
-                "dup_dropped": ev_counts["dup_dropped"],
-                "dir_pair_sym_violations": ev_counts["dir_pair_sym_violations"],
-                "ro_triple_mismatch_events": ev_counts["ro_triple_mismatch_events"],
-                "ro_off_8192_events": ev_counts["ro_off_8192_events"],
-                "neg_obs_age_events": ev_counts["neg_obs_age_events"],
-                "t12_sec_to_ns": ev_counts["t12_sec_to_ns"],
-                "t12_us_to_ns": ev_counts["t12_us_to_ns"],
-                "outlier_mad_z5_events": ev_counts["outlier_mad_z5_events"],
-            }
-            man_df = man_df[~((man_df["backend"] == b) & (man_df["month"] == ym))]
-            man_df = pd.concat([man_df, pd.DataFrame([row_entry])], ignore_index=True)
-            print(f"  -> Updated {b}_{ym}.parquet: +{len(m_ticks)} hrs -> total {h_cnt} hrs, {comb_tbl.num_rows:,d} rows, {fsize/1e6:.2f} MB")
-            del comb_tbl, new_tbl
-
-        del df
-        new_last = new_ticks[-1]
-        state_backends[b] = {
-            "last_snapshot_utc": new_last.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "last_snapshot_ist": (new_last + IST_OFFSET).strftime("%Y-%m-%dT%H:%M:%S+05:30"),
-            "last_observed_time_utc": raw_obs_max.isoformat(),
-            "last_calibrated_time_utc": raw_cal_max.isoformat(),
-            "new_hours_added": int(len(new_ticks)),
-            "added_range_utc": f"{new_ticks[0].strftime('%Y-%m-%dT%H:%M:%SZ')} .. {new_ticks[-1].strftime('%Y-%m-%dT%H:%M:%SZ')}",
-            "added_range_ist": f"{(new_ticks[0]+IST_OFFSET).strftime('%Y-%m-%dT%H:%M:%S+05:30')} .. {(new_ticks[-1]+IST_OFFSET).strftime('%Y-%m-%dT%H:%M:%S+05:30')}",
-        }
-
-    # Save updated adjustments.parquet
-    if new_adj_parts:
-        adj_comb = pd.concat([adj_existing] + new_adj_parts, ignore_index=True) if adj_existing is not None else pd.concat(new_adj_parts, ignore_index=True)
-        adj_comb.to_parquet(ADJ_PATH, index=False, compression="zstd")
-        print(f"\nUpdated adjustments.parquet: +{sum(len(x) for x in new_adj_parts):,d} rows -> {len(adj_comb):,d} total")
-    else:
-        print("\nNo new adjustment rows added.")
-
-    # Save sorted manifest
-    man_df = man_df.sort_values(["backend", "month"]).reset_index(drop=True)
-    man_df.to_csv(MANIFEST_PATH, index=False)
-
-    # Save permanent watermark state JSON
-    state = {
-        "dataset": "phanerozoic/qiskit-calibration-drift",
-        "dataset_revision": args.revision,
-        "hf_last_modified_utc": args.last_modified,
-        "synced_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "synced_at_ist": (now_utc + IST_OFFSET).strftime("%Y-%m-%dT%H:%M:%S+05:30"),
-        "backends": state_backends,
-    }
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-    print(f"\n=== SAVED WATERMARK: {STATE_PATH} ===")
-    print(json.dumps(state, indent=2))
+    res = sync_archive(
+        raw_parquet=args.raw_parquet,
+        archive_root=args.archive_dir,
+        source_revision=args.revision,
+        backends=args.backends,
+        policy=args.policy,
+        as_of_utc=as_of,
+        clock_skew_hours=args.clock_skew_hours,
+        keep_last=args.keep_last,
+    )
+    print(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

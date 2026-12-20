@@ -1,0 +1,57 @@
+{
+  "source_revision": "dd20e3056deb71a57be16b5ca838aa8f76fb253b",
+  "raw_parquet_sha256": "cfb7a49446f390c34f63e75be1f393aee74a21b72e4b204adf21cb8d58b8b032",
+  "raw_parquet_bytes": 123744145,
+  "raw_parquet_rows": 40195678,
+  "pipeline_version": "2.0.0a1",
+  "schema_version": "2.0.0",
+  "unit_policy_version": "2.0.0",
+  "generation_id": "gen_20261220T065824Z_73c71af6",
+  "previous_generation_id": "gen_20261220T062636Z_bcecb85d",
+  "built_at_utc": "2026-12-20T07:10:17.383964+00:00",
+  "build_config": {
+    "backends": [
+      "ibm_fez",
+      "ibm_kingston",
+      "ibm_marrakesh",
+      "ibm_torino"
+    ],
+    "policy": "retrospective",
+    "materialize_causal": false,
+    "as_of_utc": "2026-12-20T06:00:00+00:00",
+    "clock_skew_hours": 24.0,
+    "event_properties_count": 31,
+    "hourly_properties_count": 19,
+    "excluded_threshold_properties": [
+      "measure_threshold",
+      "measure_2_threshold",
+      "measure_reset_threshold",
+      "measure_reset_2_threshold"
+    ]
+  },
+  "dependencies": {
+    "python": "3.12.0",
+    "os": "Windows-11-10.0.26300-SP0",
+    "numpy": "2.1.0",
+    "pandas": "3.1.2",
+    "pyarrow": "26.0.1",
+    "scipy": "1.18.1"
+  },
+  "performance": {
+    "total_seconds": 713.29,
+    "per_backend_seconds": {
+      "ibm_fez": 225.16,
+      "ibm_kingston": 222.5,
+      "ibm_marrakesh": 250.01,
+      "ibm_torino": 14.3
+    },
+    "peak_rss_mb": 7303.99
+  },
+  "storage": {
+    "total_events_bytes": 231424723,
+    "total_partition_bytes": 118458640,
+    "adjustments_bytes": 8916528,
+    "adjustments_rows": 1286922,
+    "partitions_written": 40
+  }
+}

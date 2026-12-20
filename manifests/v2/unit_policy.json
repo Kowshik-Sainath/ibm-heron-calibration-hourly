@@ -1,0 +1,19 @@
+{
+  "unit_policy_version": "2.0.0",
+  "registry": [
+    {
+      "rule_id": "t12_sec_labeled_us_pre_2026_05_08",
+      "properties": "T1,T2",
+      "backends": "ibm_fez,ibm_kingston,ibm_marrakesh,ibm_torino",
+      "obs_start_utc": "2026-01-31T00:00:00Z",
+      "obs_end_utc": "2026-05-08T00:00:00Z",
+      "declared_unit": "us",
+      "inferred_unit": "s",
+      "conversion_factor": 1000000000.0,
+      "value_upper_bound": 0.001,
+      "source_revisions": "44955b8831e2bc1765f0dbfe38c40aabccc198c5,dd20e3056deb71a57be16b5ca838aa8f76fb253b",
+      "evidence": "81,072 rows across 4 backends (fez=29,556, kingston=14,192, marrakesh=25,635, torino=11,689) have raw unit='us' with values 2.73e-6..6.96e-4 (matching 2.7 us..696 us when treated as seconds). Clean 821x gap to min(us regime)=0.5714 us (marrakesh q103 2026-10-20).",
+      "validation_status": "verified_empirical_distribution_pending_pre_may_ibm_csv"
+    }
+  ]
+}

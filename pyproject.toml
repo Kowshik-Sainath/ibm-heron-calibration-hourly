@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ibm-heron-calibration-pipeline"
+version = "2.0.0a1"
+description = "Scientifically validated, fixed-schema calibration-event and hourly snapshot pipeline for IBM Heron processors."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+analysis = ["scipy>=1.10"]
+
+[tool.setuptools.packages.find]
+include = ["calibration_pipeline*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

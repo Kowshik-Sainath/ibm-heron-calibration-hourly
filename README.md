@@ -1,173 +1,118 @@
-# `calibration_data` — Fixed-Schema Hourly IBM Heron Calibration Archive
+# `ibm-heron-calibration-hourly` — IBM Heron Calibration Archive & `v2` Pipeline
 
-Clean, unit-standardized, hourly (`1h` UTC) Parquet archive built from the Hugging Face dataset [`phanerozoic/qiskit-calibration-drift`](https://huggingface.co/datasets/phanerozoic/qiskit-calibration-drift), with helper scripts to sync new hours incrementally and export human-readable CSV files on demand.
+Scientifically validated, fixed-schema calibration-event and hourly hardware-state pipeline derived from [`phanerozoic/qiskit-calibration-drift`](https://huggingface.co/datasets/phanerozoic/qiskit-calibration-drift), built for physical-layer superconducting qubit error profiling, drift analysis, and calibration-derived Qiskit Aer / Stim noise-model foundations (MeitY-funded *Quantum Error Correction Appliance using Rudra Server* internship project).
 
-- **Current synced revision (commit SHA):** `dd20e3056deb71a57be16b5ca838aa8f76fb253b`
-- **Hugging Face `lastModified`:** `2026-12-20T04:34:49.000Z` (`2026-12-20 10:04:49 IST`)
-- **Initial archive build revision:** `44955b8831e2bc1765f0dbfe38c40aabccc198c5` (`2026-12-19T09:06:40.000Z`)
-- **Standard units:** **all times and lengths in nanoseconds (`ns`)**; all errors and probabilities as **dimensionless fractions `[0, 1]`**.
+> **Important:** This repository provides **calibration-derived hardware parameters**, **not** an exact characterization of IBM Quantum hardware noise. Effects such as crosstalk, leakage, coherent rotation errors, correlated bursts, non-Markovian 1/f noise, operational status, and syndrome data are absent from the upstream source. **Hourly snapshots are NOT independent calibration measurements** — use Layer 1 (events) for statistical inference and drift fitting.
 
 ---
 
-## 1. Current Sync Watermark (Do Not Lose — Stored in `sync_state.json`)
+## 1. Provenance & Pinned Source Revision
 
-The next run of `sync_incremental.py` automatically starts from the hour **after** these timestamps:
-
-| Backend | Processor | Qubits / Directed Edges | Last Pushed Snapshot (UTC) | Last Pushed Snapshot (IST) | Raw `last_observed_time` (UTC) |
-|---|---|---:|---|---|---|
-| `ibm_fez` | Heron r2 | `156` / `352` (`176` edges) | `2026-12-20T03:00:00Z` | `2026-12-20 08:30:00` | `2026-12-20T03:34:08+00:00` |
-| `ibm_kingston` | Heron r2 | `156` / `352` (`176` edges) | `2026-12-20T04:00:00Z` | `2026-12-20 09:30:00` | `2026-12-20T04:34:22+00:00` |
-| `ibm_marrakesh` | Heron r2 | `156` / `352` (`176` edges) | `2026-12-15T04:00:00Z` | `2026-12-15 09:30:00` | `2026-12-15T04:00:00+00:00` |
-| `ibm_torino` | Heron r1 (retired 2026-04-27) | `133` / `300` (`150` edges) | `2026-04-01T14:00:00Z` | `2026-04-01 19:30:00` | `2026-04-01T14:43:42.453400+00:00` |
+- **Upstream dataset:** `phanerozoic/qiskit-calibration-drift` ([collector source](https://github.com/CharlesCNorton/qiskit-calibration-drift))
+- **Pinned `v2` source revision:** `dd20e3056deb71a57be16b5ca838aa8f76fb253b` (`40,195,678` rows, `31` columns, `123,744,145` bytes, SHA-256 `cfb7a49446f390c34f63e75be1f393aee74a21b72e4b204adf21cb8d58b8b032`)
+- **Initial `v1` archive revision:** `44955b8831e2bc1765f0dbfe38c40aabccc198c5` (legacy `v1` monthly Parquets remain preserved on disk; **`v1` flag columns contain `ISS-01` misalignments — use `v2` for research!**)
+- **Backends covered:** `ibm_fez`, `ibm_kingston`, `ibm_marrakesh` (Heron r2, 156 qubits) and `ibm_torino` (Heron r1, 133 qubits, retired 2026-04-27)
 
 ---
 
-## 2. Folder Layout & What Every File Does
+## 2. Layered Architecture (`v2`)
 
-```text
-calibration_data/
-  ibm_fez/ibm_fez_2026-01.parquet .. 2026-12.parquet         # 12 monthly files, 3,552 keys/hr
-  ibm_kingston/ibm_kingston_2026-01.parquet .. 2026-12.parquet
-  ibm_marrakesh/ibm_marrakesh_2026-01.parquet .. 2026-12.parquet
-  ibm_torino/ibm_torino_2026-01.parquet .. 2026-04.parquet   # 4 monthly files, 3,028 keys/hr
-  csv_exports/                                                # On-demand human-readable CSVs
-  build_calibration_archive.py                                # Full archive builder (from raw HF Parquet)
-  sync_incremental.py                                         # Incremental updater (pushes only new hours)
-  export_csv.py                                               # Parquet -> CSV converter (single hour & trends)
-  adjustments.parquet                                         # Audit log of every unit rescale & masked ceiling
-  validation_manifest.csv                                     # Row counts, flags, sizes, SHA-256 per file
-  sync_state.json                                             # Saved last-pushed watermark per backend
-  README.md                                                   # This file
+See [docs/data_schema.md](docs/data_schema.md) for full column types.
+
+| Layer | Location | Properties | Purpose |
+|---|---|---|---|
+| **Layer 0 — Raw** | External (`train-*.parquet`, immutable) | `35` IBM props + `16` weather cols | Immutable upstream source |
+| **Layer 1 — Normalized Events** | `v2_archive/generations/<gen>/events/<backend>/<backend>_events.parquet` | **31 non-threshold IBM props** (all 15 durations retained!) | Statistical inference, drift fitting, exact-`calibrated_time` readout triples, sub-hour CZ/SX events |
+| **Layer 2 — Hourly Snapshots** | `v2_archive/generations/<gen>/<backend>/<backend>_YYYY-MM.parquet` | **19 IBM-parity props** (`ns` / `fraction`) | Time-indexed hardware states & simulator replay (`retrospective` materialized; `causal` on-demand via API/CLI) |
+| **Audit & Manifests** | `adjustments.parquet`, `manifest_partitions.csv`, `manifest_backends.csv`, `unit_policy.json`, `sync_state.json`, `CURRENT.json` | — | SHA-256 verification, generation-based publication, value-aware provenance |
+
+*(Excluded from `v2`: 4 arbitrary-unit discriminator thresholds `measure_*_threshold` and all 16 environmental/space-weather columns, specifically excluding `SN` which is CC-BY-NC-4.0.)*
+
+---
+
+## 3. Temporal Semantics (`retrospective` vs `collector-causal`)
+
+See [docs/temporal_semantics.md](docs/temporal_semantics.md).
+
+- **`retrospective` (materialized by default):** selects the event with the latest `calibrated_time <= snapshot_utc`. Suitable for exploratory physical-layer profiling and historical state replay. **Not safe for causal forecasting** (`15.3%–21.4%` of hourly cells have `first_observed_time > snapshot_utc`).
+- **`causal` (collector-causal, on-demand via API/CLI):** defines `available_time = max(calibrated_time, first_observed_time)` and selects the event with the **maximum `calibrated_time`** among eligible events with `available_time <= snapshot_utc`. Late-arriving older calibrations never overwrite newer eligible calibrations. Reflects upstream 30-min GitHub Action poller availability — **not** exact live IBM API publication time.
+
+---
+
+## 4. Scientific Policies & Quality Categories
+
+- **Unit normalization ([docs/unit_normalization.md](docs/unit_normalization.md)):** Standardizes all coherence and duration properties to `ns` and errors/probabilities to dimensionless `fraction`. Explicitly inspects declared `unit` first; applies the pre-`2026-05-08` `T1`/`T2` seconds-labeled-`"us"` correction only inside its versioned registry window (`81,072` rows, `821×` empirical separation; **pre-May IBM CSV reference verification remains open**). Ambiguous or out-of-regime values are flagged `ambiguous_unit` (`NaN`), never guessed.
+- **Failure-ceiling semantics:** Gate errors `== 1.0` / `>= 0.999` are masked to `null` in Layer 2 (`ceiling_gate`), logged in `adjustments.parquet`, and kept verbatim in Layer 1. When computing gate-calibration failure rates, always use **property-specific denominators** (never divide gate ceilings by all calibration events). A **failed calibration** (saturation/no-result sentinel), a **high measured gate infidelity** (valid degraded gate, kept as research signal), and an **unavailable simulator parameter** (`null` / excluded) are distinct concepts. Readout flip probabilities `== 1.0` (`exact_1_readout_prob`) and `[0.999, 1.0)` (`near_ceiling_ge_999`) are **numerically preserved** because inspection showed they represent real stuck/inverted readout states (`readout_error ≈ 0.5`).
+- **Property availability terminology:** Missing upstream properties for a backend (for example, **seven calibration properties are available for `ibm_torino` in the archived upstream dataset**) do **not** imply unsupported hardware capabilities.
+- **Separated flags:** `quality_flags` (staleness, ceilings, clock skew, `ro_triple_mixed_ct`, `ambiguous_unit`), `physics_flags` (`t2_gt_2t1`, `t12_out_of_range` — values never overwritten), and `heuristic_flags` (`high_err_1q_gate`, `high_err_2q_gate`, `high_ro_flip_gt_05`, `high_ro_err_gt_25`, `ro_off_8192_grid`, `gate_hierarchy`). Statistical anomalies live separately in `calibration_pipeline/anomaly.py`.
+- **Calibration freshness:** Stale values are retained with `age_hours` (`float64`) and `stale` warnings — e.g., `ibm_fez q72 T2` dates from `2025-10-21` (`>10,000 h` old) and is hidden by IBM's web UI. Always inspect `age_hours` before simulator use.
+- **Operational status & topology:** `export_csv.py` defaults `"Operational"` to `"Unknown"` (accepts `--operational-csv`). Edges represent **observed historical calibrated CZ pairs**, not authoritative current IBM `backend.target` connectivity.
+
+---
+
+## 5. IBM Validation Scope & Synchronization Strategy
+
+- **IBM reference validation:** Independently reproduced **`3,494 / 3,494` (`100.000%`, `max_ae = 7.869e-14`, `max_re = 5.151e-10`)** against `ibm_fez_calibrations_2026-12-18T08_20_17Z.csv` at `2026-12-18 09:00 UTC` (`extra = 1`: stale `q72 T2`). **Scope limitation:** validates 1 backend × 1 post-May timestamp only; `ibm_kingston`, `ibm_marrakesh`, `ibm_torino`, and pre-May seconds-labeled-`"us"` records lack independent IBM reference CSVs.
+- **Causal validation scope:** Exhaustive timestamp-eligibility checks (`calibrated_time`, `first_observed_time`, `available_time <= snapshot_utc`) passed with `0` violations across `78,549,899` non-missing causal cells; independent brute-force latest-eligible-event selection was verified on **`200` representative reference cases** (`0` mismatches).
+- **Synchronization strategy ([docs/incremental_sync.md](docs/incremental_sync.md)):** In our measured staging comparison on `ibm_fez`, clean generation-published full rebuilds (`136.8 s`) were faster and used less RAM than the in-memory pandas outer-merge diff (`200.4 s`, `8.1 GB` peak RSS). Full generation rebuilds are therefore retained as the **default strategy** for this repository's current scale; this is **not** a claim that full rebuilds are universally faster than incremental sync. `sync_incremental.py` stays available as an optional revision-aware method.
+
+---
+
+## 6. Installation, CLI Usage & Tests
+
+```bash
+# Python >= 3.10 (Linux or Windows; Linux/Rudra execution is NOT TESTED yet)
+python3 -m pip install -r requirements.txt
+# Optional editable install + pytest:
+python3 -m pip install -e ".[dev,analysis]"
 ```
 
-### Python Scripts Explained
+```bash
+# Full v2 archive rebuild (writes into v2_archive/, kept outside Git)
+python -X utf8 build_calibration_archive.py \
+  --raw-parquet /path/to/train.parquet \
+  --out-dir v2_archive \
+  --revision dd20e3056deb71a57be16b5ca838aa8f76fb253b \
+  --policy retrospective
 
-| File | Purpose | When to run it |
-|---|---|---|
-| **`export_csv.py`** | Converts any hourly snapshot (or multi-day time range trend) from Parquet into a human-readable CSV inside `csv_exports/`. Supports wide IBM-style CSV (`ns` or `us`), full long CSV with flags, and trend CSVs filtered by property/qubit/edge. | Anytime you want to open a snapshot or plot trends in Excel. |
-| **`sync_incremental.py`** | Reads `sync_state.json`, checks each backend's latest stored hour, appends **only** new hours from a newly downloaded raw Hugging Face Parquet, appends only new adjustment rows to `adjustments.parquet`, updates `validation_manifest.csv`, and saves the new watermark. | Whenever you download a newer Hugging Face version. |
-| **`build_calibration_archive.py`** | Builds the entire 40-file `calibration_data` archive from scratch from the raw Hugging Face Parquet, running all cleaning, unit conversions (`s/us -> ns`), quality/physics/identity/time/outlier checks, ceiling masking, and SHA-256 manifest generation. | Only for a full clean rebuild (e.g., if you change schema rules). |
+# Optional revision-aware incremental sync
+python -X utf8 sync_incremental.py \
+  --raw-parquet /path/to/new_train.parquet \
+  --archive-dir v2_archive \
+  --revision <new_hf_commit_sha>
 
-### Data & Audit Files Explained
-- **`adjustments.parquet`** — row-level audit trail (`backend`, `property`, `qubit_a`, `qubit_b`, `calibrated_time`, `field`, `old_value`, `new_value`, `reason`). Logs every `T1`/`T2` `s -> ns` fix, `us -> ns` conversion, and masked failure ceiling (`>= 0.999 -> null`).
-- **`validation_manifest.csv`** — one row per monthly Parquet file with hour count, row count, `ok`/`flagged`/`ceiling`/`missing` totals, check counters (`t2_gt_2t1_cells`, `stale_cells`, `dup_dropped`, `dir_pair_sym_violations`, `ro_triple_mismatch_events`, `ro_off_8192_events`, `neg_obs_age_events`, `outlier_mad_z5_events`), byte size, and SHA-256 hash.
-- **`sync_state.json`** — exact per-backend watermark (`last_snapshot_utc`, `last_snapshot_ist`, `last_observed_time_utc`, `last_calibrated_time_utc`) so incremental syncs never overlap or skip hours.
+# Export single-hour CSV (retrospective or collector-causal; default Operational=Unknown)
+python -X utf8 export_csv.py --archive-dir v2_archive --backend ibm_fez --time "2026-12-18 09:00Z" --policy causal --format long
 
----
+# Validate snapshot against an IBM web CSV download
+python -X utf8 validation/validate_against_ibm.py --archive-dir v2_archive --backend ibm_fez --time "2026-12-18 09:00Z" --ibm-csv /path/to/ibm.csv
 
-## 3. How to Export Readable CSV Files (`export_csv.py`)
-
-Run these from `C:\Users\reddy\Desktop\Quantum\calibration_data` (CSVs are saved into `csv_exports\`):
-
-```powershell
-# 1. Single hour snapshot — IBM-style 21-column CSV (default: T1/T2 in ns)
-python -X utf8 export_csv.py --backend ibm_fez --time "2026-12-18 11:00Z"
-
-# 2. Same using India time (IST) and T1/T2 in microseconds (matches IBM web CSV)
-python -X utf8 export_csv.py --backend ibm_fez --time "2026-12-18 17:00+05:30" --t12-unit us
-
-# 3. Single hour snapshot — full long CSV (shows status, flags, calibrated_time, age_hours)
-python -X utf8 export_csv.py --backend ibm_fez --time "2026-12-18 11:00Z" --format long
-
-# 4. Trend CSV for one property & qubit across dates (ready for Excel line charts)
-python -X utf8 export_csv.py --backend ibm_fez --start "2026-12-10" --end "2026-12-20 03:00Z" --property T1 --qubit 0
-
-# 5. Trend CSV for a two-qubit CZ edge across dates
-python -X utf8 export_csv.py --backend ibm_fez --start "2026-12-10" --end "2026-12-20 03:00Z" --property cz_gate_error --qubit 104 --qubit-b 105
+# Run automated unit & regression tests (stdlib unittest OR pytest)
+python -X utf8 -m unittest discover -s tests -v
 ```
 
-### How to Sync Newer Hugging Face Data Later
-
-```powershell
-# After downloading a newer train-00000-of-00001.parquet from Hugging Face:
-python -X utf8 sync_incremental.py `
-  --raw-parquet path\to\new_train.parquet `
-  --revision <hf_commit_sha> `
-  --last-modified <hf_lastModified_iso>
-```
-
-### Quick Python Read (No CSV Needed)
-
-```python
-import pandas as pd
-
-df = pd.read_parquet(
-    r"C:\Users\reddy\Desktop\Quantum\calibration_data\ibm_fez\ibm_fez_2026-12.parquet",
-    filters=[("snapshot_utc", "==", pd.Timestamp("2026-12-18 11:00:00+00:00"))],
-)
-usable = df[df["status"].isin(["ok", "flagged"])]  # excludes missing & ceiling
-```
+*(**Platform status:** Tested on Windows 11 / Python 3.12.0. **Linux and Rudra Server execution: `NOT TESTED`** — code uses `pathlib`, CLI args, and standard dependencies.)*
 
 ---
 
-## 4. Fixed Parquet Schema & Standard Units
+## 7. Storage Separation & Dual Licensing
 
-All **40** monthly Parquet files share the **exact same 13-column schema**:
+**Recommended storage layout:**
+- **GitHub:** source code (`calibration_pipeline/`, CLIs), `tests/`, `validation/`, `docs/`, `unit_policy.json`, manifests, and small examples.
+- **Hugging Face / approved research storage:** full `v2_archive/` (`events/` + hourly Parquets + `adjustments.parquet`, kept out of Git via `.gitignore`).
+- **Rudra Server:** local cached dataset copies, analysis scripts, and simulation outputs.
 
-| Column | Arrow Type | Description |
-|---|---|---|
-| `snapshot_utc` | `timestamp[ms, tz=UTC]` | Hourly grid timestamp (UTC) |
-| `backend` | `string` | `ibm_fez`, `ibm_kingston`, `ibm_marrakesh`, `ibm_torino` |
-| `property` | `string` | Canonical IBM property name (19 fixed properties below) |
-| `scope` | `string` | `qubit`, `gate1q`, or `gate2q` |
-| `qubit_a` | `int16` | Qubit index (`0..155` Heron r2; `0..132` `ibm_torino`) |
-| `qubit_b` | `int16` | Coupled neighbor for `gate2q`; `-1` for single-qubit properties |
-| `value` | `float64` | Value in `ns` or `fraction`; **`null` when `status` is `missing` or `ceiling`** |
-| `unit` | `string` | `"ns"` (all times/lengths) or `"fraction"` (all errors/probs) |
-| `status` | `string` | `"ok"`, `"flagged"`, `"ceiling"`, or `"missing"` |
-| `flags` | `string` | Pipe-delimited review flags (`""` when none) |
-| `calibrated_time` | `timestamp[us, tz=UTC]` | Latest IBM `calibrated_time <= snapshot_utc`; `null` if missing |
-| `age_hours` | `float32` | `snapshot_utc - calibrated_time` in hours |
-| `regime` | `string` | `"pre_2026-05-08"` or `"post_2026-05-08"` |
+**Licensing (separate for code vs data):**
+- **Software / scripts / tests / docs:** **MIT License** (see [LICENSE](LICENSE)).
+- **Derived calibration data (Parquet / CSV):** **Creative Commons Attribution 4.0 International ([CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/))**, derived from `phanerozoic/qiskit-calibration-drift` (commit `dd20e3056deb71a57be16b5ca838aa8f76fb253b`), originally collected from IBM Quantum `backend.properties()` via Qiskit Runtime by Charles C. Norton. The `SN` (Sunspot Number, CC-BY-NC-4.0) column and all other environmental covariates are **excluded**.
+- **Suggested attribution:**
+  > Calibration data derived from `phanerozoic/qiskit-calibration-drift` (commit `dd20e3056deb71a57be16b5ca838aa8f76fb253b`, CC-BY-4.0), collected from IBM Quantum `backend.properties()` via Qiskit Runtime (`github.com/CharlesCNorton/qiskit-calibration-drift`). Normalized to `ns` / `fraction` with 31-property event archive, 19-property hourly snapshots, separated quality/physics/heuristic flags, and versioned transformation provenance.
 
-### The 19 Fixed Properties Included
-- **Coherence (`ns`):** `T1`, `T2`
-- **Readout (`fraction`):** `readout_error`, `prob_meas0_prep1`, `prob_meas1_prep0`, `init_error`, `measure_gate_error`, `measure_2_gate_error`
-- **Readout length (`ns`):** `readout_length`
-- **1Q gate errors (`fraction`):** `id_gate_error`, `rx_gate_error`, `rz_gate_error` (virtual Z, always `0.0`), `sx_gate_error`, `x_gate_error`, `xslow_gate_error`
-- **1Q gate length (`ns`):** `sx_gate_length`
-- **2Q gate errors (`fraction`):** `cz_gate_error`, `rzz_gate_error`
-- **2Q gate length (`ns`):** `cz_gate_length`
-
-*(Excluded from this archive: 4 raw discriminator thresholds `measure_*_threshold` with arbitrary units `-1.48e9..+7.86e8`, 4 reset/measure-reset lengths, and 8 extra/duplicate gate lengths including virtual `rz_gate_length`.)*
-
-### `status` & `flags` Reference
-- **`status="missing"`:** no calibration with `calibrated_time <= snapshot_utc` exists (`value = null`). E.g., `ibm_torino` lacks 12 of the 19 properties; `ibm_kingston` lacks `T1`/`T2` on `q146`; `init_error` appears on Heron r2 starting Aug 2026 (`120–147/156` qubits).
-- **`status="ceiling"`:** error/probability `>= 0.999` (IBM's "no result" ceiling); `value = null` here, original value logged in `adjustments.parquet`.
-- **`status="flagged"`:** valid value present, accompanied by one or more review flags in `flags`:
-  - `stale` (exceeds cadence threshold: `T1`/`T2`/`xslow` `96h`, readout/`init` `24h`, `cz`/`sx`/`rzz` `48h`, `id`/`x`/`rx`/`measure_2` `72h`)
-  - `t2_gt_2t1`, `t12_out_of_range` (`<1,000 ns` or `>1,000,000 ns`), `high_err_1q` (`>0.05`), `high_err_2q` (`>0.20`), `p_flip_gt_05` (`>0.5`), `prob_zero` (non-`rz` error/prob `== 0.0`)
-  - `len_band` (outside `[10, 5000] ns`), `len_changed` (differs from modal length on that key), `gate_hierarchy` (`cz < max(endpoint sx)`)
-  - `ro_off_8192_grid` (note: `933` `ibm_fez` and `3` `ibm_marrakesh` rows match a valid `1/10000` shot grid), `ro_triple_mismatch`
-  - `neg_obs_age` (`calibrated_time > observed_time` clock skew), `outage_nov2026` (`2026-11-13..18`), `outlier_mad_z` (`|robust log z| > 5`)
-  - `sec_to_ns_fixed` (informational only — does **not** set `status="flagged"`)
-
----
-
-## 5. Upstream Dataset Details, Sources & License
-
-### Source Dataset
-- **Name:** `phanerozoic/qiskit-calibration-drift` on Hugging Face
-- **URL:** https://huggingface.co/datasets/phanerozoic/qiskit-calibration-drift
-- **Collector source:** https://github.com/CharlesCNorton/qiskit-calibration-drift
-- **How it is collected:** A GitHub Action polls IBM Quantum `backend.properties()` on available Heron devices (all at IBM Yorktown Heights, NY, `lat=41.27, lon=-73.78`) every 30 minutes, reads IBM's historical properties since the previous poll, and appends events keyed on `(backend, property, qubit_a, qubit_b, calibrated_time)` starting `2026-01-31`.
-- **Upstream data sources:**
-  - Calibration parameters: **IBM Quantum `backend.properties()` via Qiskit Runtime**.
-  - Environmental & space-weather covariates *(not copied into `calibration_data`)*: GFZ Helmholtz Centre for Geosciences (Matzka et al. 2021, *Space Weather*, doi:10.1029/2020SW002641), WDC-SILSO (`SN`), NOAA SWPC (Kp fallback, Bz, Dst, 10 cm flux), NMDB Newark neutron monitor, `api.weather.gov` (KHPN), plus archive fills from Iowa Environmental Mesonet (KHPN), NASA CDAWeb (Wind MFI / ACE MFI), NASA SPDF OMNI2 (King & Papitashvili 2005, doi:10.1029/2004JA010649), and DRAO Penticton 10.7 cm flux.
-
-### License & Attribution Requirements
-- **Upstream license:** **CC-BY-4.0** (Creative Commons Attribution 4.0 International), **except** the Sunspot Number column (`SN`), which is **CC-BY-NC-4.0** (Non-Commercial) per WDC-SILSO licensing.
-- **This `calibration_data` archive:** Contains **only** the 19 IBM calibration properties (none of the 16 weather/space-weather columns, and **specifically excludes `SN`**). Under CC-BY-4.0, you may use, share, and adapt it for research or commercial work **provided you give appropriate attribution**, link to the license ([CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)), and indicate changes made.
-- **Suggested attribution when publishing or sharing derived results:**
-  > Calibration data derived from `phanerozoic/qiskit-calibration-drift` (commit `dd20e3056deb71a57be16b5ca838aa8f76fb253b`, CC-BY-4.0), originally collected from IBM Quantum `backend.properties()` via Qiskit Runtime by Charles C. Norton (`github.com/CharlesCNorton/qiskit-calibration-drift`). Modified to fixed hourly UTC snapshots with all times normalized to nanoseconds, failure ceilings (`>= 0.999`) masked to null, and quality/physics review flags added.
-
-*(If you ever use the raw Hugging Face Parquet directly and include the `SN` column, the **non-commercial CC-BY-NC-4.0** restriction applies to `SN`.)*
-
----
-
-## 6. Known Data Caveats to Keep in Mind
-- **Pre- vs post-`2026-05-08` regime shift:** `cz_gate_error` and `sx_gate_error` recalibrated ~hourly (`95.6%` unchanged values) before `2026-05-08` and ~daily afterward. Do **not** mix pre- and post-May data blindly for forecasting (`regime` column labels every row).
-- **Historical `T1`/`T2` unit bug (fixed here):** rows before `2026-05-08` (and 100% of `ibm_torino`) were stored in seconds labeled `"us"`. `build_calibration_archive.py` and `sync_incremental.py` rescale by **value** (`< 0.01 -> *1e9` ns; else `*1e3` ns) and record every row in `adjustments.parquet`.
-- **Ignore `is_new_measurement`:** in the raw dataset, `67.9%–88.6%` of fresh `calibrated_time` events with unchanged values are flagged `False`. All snapshots here use every deduplicated event.
-- **Stale qubits:** `ibm_fez` `q72` `T2` dates from `2025-10-21` (`~423 days` old) and violates `T2 <= 2*T1`. Always inspect `status` and `flags` before feeding values to Stim/Qiskit Aer.
-- **Validation vs IBM live download:** Verified `3,494 / 3,494` (`100.000%`) match within `rtol=1e-9` against IBM's `ibm_fez_calibrations_2026-12-18T08_20_17Z.csv` (`T1`/`T2` compared in `ns`).
+## 8. Additional Documentation
+- [DATASET_CARD.md](DATASET_CARD.md) — Draft dataset card for future Hugging Face / research storage release
+- [docs/data_schema.md](docs/data_schema.md) — Exact Layer 1, Layer 2, and manifest schemas
+- [docs/unit_normalization.md](docs/unit_normalization.md) — Versioned unit-correction registry
+- [docs/temporal_semantics.md](docs/temporal_semantics.md) — Retrospective vs collector-causal policies
+- [docs/incremental_sync.md](docs/incremental_sync.md) — Revision-aware sync & atomic generations
+- [docs/simulator_readiness.md](docs/simulator_readiness.md) — Aer/Stim formulas & eligibility matrix (spec only)
+- [docs/migration_plan.md](docs/migration_plan.md) — `v1` → `v2` migration checklist

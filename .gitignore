@@ -1,5 +1,46 @@
+# Python caches & build artifacts
 __pycache__/
 *.py[cod]
-*.tmp
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Jupyter & IDE files
+.ipynb_checkpoints/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS metadata
 .DS_Store
 Thumbs.db
+
+# Logs, temporary files & locks
+*.log
+*.tmp
+.sync.lock
+
+# Secrets, environment files & credentials
+.env
+.env.*
+*.pem
+*.key
+*credentials*
+*token*
+qiskit-ibm.json
+
+# Generated large v2 archive, raw HF downloads, staging & local simulation outputs
+v2_archive/
+_staging/
+raw_data/
+hf_cache/
+sim_outputs/
+train-*.parquet
