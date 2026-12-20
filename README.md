@@ -109,8 +109,6 @@ python -X utf8 validation/validate_against_ibm.py --archive-dir . --backend ibm_
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-*(**Platform status:** Tested on Windows 11 / Python 3.12.0. **Linux and Rudra Server execution: `NOT TESTED`** — code uses `pathlib`, CLI args, and standard dependencies.)*
-
 ---
 
 ## 7. Storage Layout & Dual Licensing
